@@ -1,0 +1,149 @@
+# scheduled job
+name: run
+
+on:
+  repository_dispatch:
+    types: [run]
+  workflow_dispatch:
+    inputs:
+      deploy_worker:
+        description: "Redeploy worker"
+        type: boolean
+        default: false
+      force:
+        description: "Force"
+        type: boolean
+        default: false
+      refit_a:
+        description: "Refit A"
+        type: boolean
+        default: false
+      refit_b:
+        description: "Refit B"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: run
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.PRIVATE_REPO }}
+          token: ${{ secrets.PRIVATE_REPO_PAT }}
+          persist-credentials: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Stamp
+        id: month
+        run: echo "month=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore cache
+        uses: actions/cache@v4
+        with:
+          path: .cache/store
+          key: store-v1-${{ steps.month.outputs.month }}
+          restore-keys: store-v1-
+
+      - name: Resolve
+        id: res
+        run: echo "tag=$(bash ci/tag.sh)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore assets
+        if: ${{ steps.res.outputs.tag != '' }}
+        uses: actions/cache@v4
+        with:
+          path: assets/current
+          key: assets-${{ steps.res.outputs.tag }}
+
+      - name: Run
+        env:
+          TAG: ${{ steps.res.outputs.tag }}
+          GH_TOKEN: ${{ secrets.PRIVATE_REPO_PAT }}
+          PRIVATE_REPO: ${{ vars.PRIVATE_REPO }}
+          PUBLIC_REPO: ${{ github.repository }}
+          SRC_EMAIL: ${{ secrets.SRC_EMAIL }}
+          SRC_KEY: ${{ secrets.SRC_KEY }}
+          FORCE: ${{ github.event.inputs.force }}
+          REFIT_A: ${{ github.event.inputs.refit_a }}
+          REFIT_B: ${{ github.event.inputs.refit_b }}
+        run: bash ci/job.sh
+
+      - name: Check worker
+        id: worker
+        run: |
+          sed -i "s#__PUBLIC_REPO_SLUG__#${{ github.repository }}#" worker/wrangler.toml
+          HASH=$(cat worker/index.js worker/wrangler.toml worker/package.json | sha256sum | cut -d' ' -f1)
+          OLD=$(cat state/worker.sha 2>/dev/null || echo none)
+          echo "hash=$HASH" >> "$GITHUB_OUTPUT"
+          if [ "$HASH" != "$OLD" ] || [ "${{ github.event.inputs.deploy_worker }}" = "true" ]; then
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install wrangler
+        if: ${{ steps.worker.outputs.deploy == 'true' }}
+        working-directory: worker
+        run: npm install --silent
+
+      - name: Deploy worker
+        if: ${{ steps.worker.outputs.deploy == 'true' }}
+        working-directory: worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx wrangler deploy
+
+      - name: Sync worker secret
+        if: ${{ steps.worker.outputs.deploy == 'true' }}
+        working-directory: worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          GH_DISPATCH_PAT: ${{ secrets.GH_DISPATCH_PAT }}
+        run: printf '%s' "$GH_DISPATCH_PAT" | npx wrangler secret put GH_DISPATCH_PAT
+
+      - name: Record worker version
+        if: ${{ steps.worker.outputs.deploy == 'true' }}
+        run: echo "${{ steps.worker.outputs.hash }}" > state/worker.sha
+
+      - name: Commit
+        if: ${{ !cancelled() }}
+        run: |
+          git config user.name "ci-bot"
+          git config user.email "ci-bot@users.noreply.github.com"
+          git checkout -- worker/wrangler.toml
+          git add state/ report/
+          if git diff --staged --quiet; then
+            echo "No changes."
+          else
+            git commit -m "Update [automated]"
+            BRANCH=$(git rev-parse --abbrev-ref HEAD)
+            OK=0
+            for i in 1 2 3; do
+              if git pull --rebase origin "$BRANCH" && git push origin "HEAD:$BRANCH"; then OK=1; break; fi
+              sleep 5
+            done
+            [ "$OK" = "1" ] || { echo "push failed"; exit 1; }
+          fi
